@@ -1,0 +1,56 @@
+# A.I. Miser
+
+A single-file Python 3 tool that finds the strongest **currently-free** coding models among the providers connected to OpenCode, researches their coding benchmark scores, and prints a ranked chart.
+
+No third-party packages are needed (standard library only).
+
+## Run
+
+```bash
+./aimiser.py
+```
+
+Useful options:
+
+```bash
+./aimiser.py --top 10        # show a longer chart (default 5)
+./aimiser.py --refresh       # bypass cached docs/benchmark pages and refetch
+./aimiser.py --offline       # no network: use cached snapshots only
+./aimiser.py --json          # machine-readable output
+./aimiser.py --no-color      # disable ANSI colors
+```
+
+Suggested cron schedule (daily and mid-day, when free quotas may reset/exhaust):
+
+```cron
+0 7,12,18 * * * $HOME/personal/aimiser/aimiser.py --no-color >> "$HOME/aimiser.log" 2>&1
+```
+
+## What it checks
+
+- **Connected providers/models**: live OpenCode API (`opencode api get /api/provider` and `/api/model`), with a sanitized cached snapshot fallback and SQLite credential metadata as a last resort. Secrets are never printed or cached by this tool.
+- **Current free tiers**:
+  - `opencode`: zero-cost active models + free-model notes from OpenCode Console docs.
+  - `openrouter`: `:free` model routes (excludes paid auto/fusion/pareto routers) + live daily free-request quota via the OpenRouter key endpoint when available.
+  - `google`: Gemini API free-tier models parsed from Google's pricing table.
+  - `groq`: Free-plan model rows and RPM/RPD/TPM/TPD limits parsed from Groq rate-limit docs.
+  - `github-copilot`: verifies the connected Copilot plan and quotas; on a Free plan maps OpenCode's `auto` model to Copilot's free auto route when advertised.
+  - `mistral` / `ollama-cloud`: reported as no free API tier with a reason when docs say so.
+  - Any other connected provider: generic zero-cost model detection with a warning to verify terms.
+- **Coding scores**: weighted composite of Artificial Analysis public benchmark data:
+  - FrontierCode-AA 2.0 (fallback FrontierCode) — 40%
+  - Terminal-Bench 4.1 (fallback 4.0) — 35%
+  - SciCode — 15%
+  - LiveCodeBench — 10%
+
+  Scores are renormalized over available benchmark components and scaled by a coverage penalty so missing benchmarks are not treated as zero. Models missing from the public leaderboard are looked up on their Artificial Analysis model page when one exists. Proxy matches (e.g. a newer dated release using the nearest dated benchmark) are marked with `*` and explained. Truly unmatched models appear separately as unscored rather than being silently guessed.
+
+## Caching & resilience
+
+Cache location: `~/.cache/aimiser` (override with `AIMISER_CACHE_DIR`).
+- Provider/model snapshot, pricing/rate-limit docs, and AA leaderboard: 12 hours.
+- Individual AA model pages: 7 days.
+- Live quota checks (OpenRouter/Copilot) run on each online invocation.
+- Network failures fall back to stale cache with warnings; partial provider failures do not stop the report.
+
+Free-tier availability and quotas can change at any time. Treat the output as a research aid and verify with the provider before relying on a model for important work.

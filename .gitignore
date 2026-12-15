@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local logs and cache
+*.log
+.cache/
+aimiser-cache/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
