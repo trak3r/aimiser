@@ -54,3 +54,7 @@ Cache location: `~/.cache/aimiser` (override with `AIMISER_CACHE_DIR`).
 - Network failures fall back to stale cache with warnings; partial provider failures do not stop the report.
 
 Free-tier availability and quotas can change at any time. Treat the output as a research aid and verify with the provider before relying on a model for important work.
+
+## License
+
+MIT © 2026 Thomas Davis. See [LICENSE](LICENSE).
