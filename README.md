@@ -4,6 +4,8 @@ A single-file Python 3 tool that finds the strongest **currently-free** coding m
 
 No third-party packages are needed (standard library only).
 
+![A.I. Miser output](screenshot.png)
+
 ## Run
 
 ```bash
