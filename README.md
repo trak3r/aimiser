@@ -17,6 +17,7 @@ Useful options:
 ./aimiser.py --refresh       # bypass cached docs/benchmark pages and refetch
 ./aimiser.py --offline       # no network: use cached snapshots only
 ./aimiser.py --json          # machine-readable output
+./aimiser.py --verbose       # include providers, other models, scoring, sources, warnings
 ./aimiser.py --no-color      # disable ANSI colors
 ```
 

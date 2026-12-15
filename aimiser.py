@@ -1526,7 +1526,7 @@ def format_bar(score: float, top_score: float, width: int, use_color: bool) -> s
     return color(bar, "cyan", use_color)
 
 
-def render_group_chart(groups: list[dict], top_n: int, use_color: bool) -> list[str]:
+def render_group_chart(groups: list[dict], top_n: int, use_color: bool, verbose: bool = False) -> list[str]:
     top_groups = groups[:top_n]
     lines = []
     lines.append(color(f"TOP {len(top_groups)} FREE CODING MODELS / PROVIDER ROUTES", "bold", use_color))
@@ -1573,7 +1573,7 @@ def render_group_chart(groups: list[dict], top_n: int, use_color: bool) -> list[
         if note:
             lines.append(color(f"      └ {note}", "dim", use_color))
 
-    # Explain proxy matches and show benchmark component detail.
+    # Explain proxy matches; show benchmark component detail only in verbose mode.
     proxies = [g for g in top_groups if ((g["primary"].get("match") or {}).get("match_type") == "proxy")]
     if proxies:
         lines.append("")
@@ -1587,22 +1587,23 @@ def render_group_chart(groups: list[dict], top_n: int, use_color: bool) -> list[
                     use_color,
                 )
             )
-    lines.append("")
-    lines.append(color("Benchmark components used (0-100; missing shown as —):", "dim", use_color))
-    for idx, g in enumerate(top_groups, 1):
-        primary = g["primary"]
-        details = primary.get("score_details") or {}
-        comps = {c["label"]: c["value"] for c in details.get("components", [])}
-        labels = ["FC2.0", "FC", "TB4.1", "TB4.0", "SciCode", "LiveCode"]
-        parts = []
-        for lab in labels:
-            if lab in comps:
-                parts.append(f"{lab} {comps[lab]:.1f}")
-        # If fallback labels were used, don't show empty primary labels.
-        part_txt = " · ".join(parts) if parts else "no coding benchmarks available"
-        coverage = details.get("coverage")
-        cov_txt = f" · coverage {int(round(coverage * 100))}%" if is_number(coverage) else ""
-        lines.append(f"  #{idx} {g['display_name']}: {part_txt}{cov_txt}")
+    if verbose:
+        lines.append("")
+        lines.append(color("Benchmark components used (0-100; missing shown as —):", "dim", use_color))
+        for idx, g in enumerate(top_groups, 1):
+            primary = g["primary"]
+            details = primary.get("score_details") or {}
+            comps = {c["label"]: c["value"] for c in details.get("components", [])}
+            labels = ["FC2.0", "FC", "TB4.1", "TB4.0", "SciCode", "LiveCode"]
+            parts = []
+            for lab in labels:
+                if lab in comps:
+                    parts.append(f"{lab} {comps[lab]:.1f}")
+            # If fallback labels were used, don't show empty primary labels.
+            part_txt = " · ".join(parts) if parts else "no coding benchmarks available"
+            coverage = details.get("coverage")
+            cov_txt = f" · coverage {int(round(coverage * 100))}%" if is_number(coverage) else ""
+            lines.append(f"  #{idx} {g['display_name']}: {part_txt}{cov_txt}")
     return lines
 
 
@@ -1631,7 +1632,10 @@ def render_other_models(groups: list[dict], top_n: int, use_color: bool) -> list
     return lines
 
 
-def render_report(providers_report, groups, top_n, use_color, ctx) -> str:
+def render_report(providers_report, groups, top_n, use_color, ctx, verbose: bool = False) -> str:
+    if not verbose:
+        return "\n".join(render_group_chart(groups, top_n, use_color, verbose=False)) + "\n"
+
     lines = []
     title = f"{APP_NAME} v{VERSION} — Free Coding Model Scout"
     lines.append(color(title, "bold", use_color))
@@ -1646,7 +1650,7 @@ def render_report(providers_report, groups, top_n, use_color, ctx) -> str:
     lines.append("")
     lines.extend(render_provider_table(providers_report, use_color))
     lines.append("")
-    lines.extend(render_group_chart(groups, top_n, use_color))
+    lines.extend(render_group_chart(groups, top_n, use_color, verbose=True))
     lines.extend(render_other_models(groups, top_n, use_color))
     lines.append("")
     lines.extend([
@@ -1743,6 +1747,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--refresh", action="store_true", help="ignore fresh caches and refetch network sources")
     parser.add_argument("--offline", action="store_true", help="use cached data only (no network requests)")
     parser.add_argument("--json", action="store_true", help="print machine-readable JSON instead of the chart")
+    parser.add_argument("--verbose", action="store_true", help="show providers, other models, scoring, sources, and warnings")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     args = parser.parse_args(argv)
     if args.top < 1:
@@ -1792,7 +1797,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    report = render_report(providers_report, groups, top_n, use_color, ctx)
+    report = render_report(providers_report, groups, top_n, use_color, ctx, verbose=args.verbose)
     sys.stdout.write(report)
     return 0
 
