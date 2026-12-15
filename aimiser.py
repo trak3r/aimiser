@@ -24,6 +24,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import time
 import urllib.error
 import urllib.request
@@ -1526,6 +1527,24 @@ def format_bar(score: float, top_score: float, width: int, use_color: bool) -> s
     return color(bar, "cyan", use_color)
 
 
+TERMINAL_WIDTH = 80
+
+
+def wrap_prefixed(text: str, prefix: str, width: int = TERMINAL_WIDTH, subsequent: str | None = None) -> list[str]:
+    """Wrap text to width, prefixing the first line and indenting continuation lines."""
+    subsequent = " " * len(prefix) if subsequent is None else subsequent
+    available = max(10, width - max(len(prefix), len(subsequent)))
+    chunks = textwrap.wrap(
+        text,
+        width=available,
+        break_long_words=False,
+        break_on_hyphens=False,
+    ) or [""]
+    out = [prefix + chunks[0]]
+    out.extend(subsequent + chunk for chunk in chunks[1:])
+    return out
+
+
 def render_group_chart(groups: list[dict], top_n: int, use_color: bool, verbose: bool = False) -> list[str]:
     top_groups = groups[:top_n]
     lines = []
@@ -1535,27 +1554,32 @@ def render_group_chart(groups: list[dict], top_n: int, use_color: bool, verbose:
         return lines
 
     top_score = max([g["coding_score"] for g in top_groups if g["coding_score"] is not None] or [0.0])
-    p_width = max([len("provider"), len("github-copilot")] + [len(str(g.get("provider") or "")) for g in top_groups])
-    m_width = min(42, max([len("model"), 24] + [len(str(g.get("display_name") or "")) for g in top_groups]))
-    bar_width = 24
+    # Keep the default top-N table within 80 columns:
+    # 30 fixed chars + provider width + model width + bar width <= 80.
+    p_width = min(12, max([len("provider"), len("github-copilot")] + [len(str(g.get("provider") or "")) for g in top_groups]))
+    m_width = min(32, max([len("model")] + [len(str(g.get("display_name") or "")) for g in top_groups]))
+    bar_width = max(4, min(10, TERMINAL_WIDTH - 30 - p_width - m_width))
     header = (
-        f"  {'#':>2}  {'provider':<{p_width}}  {'model':<{m_width}}  {'score':>6}  "
-        f"{'relative coding score':<{bar_width}}  {'AA-II':>5}  {'ctx':>5}"
+        f"  {'#':>2}  {'provider':<{p_width}}  {'model':<{m_width}}  {'score':>5}  "
+        f"{'bar':<{bar_width}}  {'AA-II':>5}  {'ctx':>4}"
     )
     lines.append(color(header, "dim", use_color))
     for idx, g in enumerate(top_groups, 1):
         score = g["coding_score"]
-        score_txt = f"{score:6.1f}" if score is not None else "     —"
+        score_txt = f"{score:5.1f}" if score is not None else "    —"
         ii = g["aa_intelligence_index"]
         ii_txt = f"{ii:5.1f}" if is_number(ii) else "    —"
-        ctx_txt = fmt_context(g.get("context"))
+        ctx_txt = fmt_context(g.get("context"))[:4]
+        provider = str(g.get("provider") or "")
+        if len(provider) > p_width:
+            provider = provider[: p_width - 1] + "…"
         model = str(g.get("display_name") or "")
         if len(model) > m_width:
             model = model[: m_width - 1] + "…"
         bar = format_bar(score, top_score, bar_width, use_color) if score is not None else "·" * bar_width
         line = (
-            f"  {idx:>2}  {str(g.get('provider')):<{p_width}}  {model:<{m_width}}  {score_txt:>6}  "
-            f"{bar}  {ii_txt:>5}  {ctx_txt:>5}"
+            f"  {idx:>2}  {provider:<{p_width}}  {model:<{m_width}}  {score_txt:>5}  "
+            f"{bar}  {ii_txt:>5}  {ctx_txt:>4}"
         )
         lines.append(line)
         note = g.get("free_note") or ""
@@ -1571,7 +1595,8 @@ def render_group_chart(groups: list[dict], top_n: int, use_color: bool, verbose:
             if alt_names:
                 note = (note + "; " if note else "") + "also free via " + ", ".join(alt_names)
         if note:
-            lines.append(color(f"      └ {note}", "dim", use_color))
+            for nline in wrap_prefixed(note, "      └ ", TERMINAL_WIDTH):
+                lines.append(color(nline, "dim", use_color))
 
     # Explain proxy matches; show benchmark component detail only in verbose mode.
     proxies = [g for g in top_groups if ((g["primary"].get("match") or {}).get("match_type") == "proxy")]
@@ -1579,14 +1604,12 @@ def render_group_chart(groups: list[dict], top_n: int, use_color: bool, verbose:
         lines.append("")
         for g in proxies:
             match = g["primary"].get("match") or {}
-            lines.append(
-                color(
-                    f"  * Proxy score: {g['display_name']} uses Artificial Analysis model "
-                    f"'{match.get('matched_slug')}' ({match.get('proxy_reason') or 'closest available benchmark'}).",
-                    "yellow",
-                    use_color,
-                )
+            proxy_text = (
+                f"* Proxy score: {g['display_name']} uses Artificial Analysis model "
+                f"'{match.get('matched_slug')}' ({match.get('proxy_reason') or 'closest available benchmark'})."
             )
+            for pline in wrap_prefixed(proxy_text, "  ", TERMINAL_WIDTH, subsequent="    "):
+                lines.append(color(pline, "yellow", use_color))
     if verbose:
         lines.append("")
         lines.append(color("Benchmark components used (0-100; missing shown as —):", "dim", use_color))
