@@ -15,7 +15,7 @@ No third-party packages are needed (standard library only).
 Useful options:
 
 ```bash
-./aimiser.py --top 10        # show a longer chart (default 5)
+./aimiser.py --top 10        # show a longer chart (default 8)
 ./aimiser.py --refresh       # bypass cached docs/benchmark pages and refetch
 ./aimiser.py --offline       # no network: use cached snapshots only
 ./aimiser.py --json          # machine-readable output

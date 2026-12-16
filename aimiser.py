@@ -13,6 +13,7 @@ Only Python's standard library is required.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import hashlib
 import html
@@ -25,6 +26,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -120,6 +122,59 @@ def color(text: str, code: str, enabled: bool) -> str:
 def warn(message: str) -> None:
     if message not in WARNINGS:
         WARNINGS.append(message)
+
+
+class Progress:
+    """Phase progress on stderr, so stdout (chart / --json) stays clean.
+
+    On a TTY this shows a spinner with elapsed time; otherwise it prints
+    one line per phase (useful in cron logs).
+    """
+
+    _FRAMES = "-\\|/"
+
+    def __init__(self, enabled: bool, spinner: bool):
+        self.enabled = enabled
+        self.spinner = spinner
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._start = 0.0
+        self._label = ""
+
+    def _spin(self) -> None:
+        i = 0
+        while not self._stop.is_set():
+            elapsed = time.time() - self._start
+            frame = self._FRAMES[i % len(self._FRAMES)]
+            i += 1
+            print(f"\r{self._label} {frame} {elapsed:.0f}s  ", end="", file=sys.stderr, flush=True)
+            self._stop.wait(0.12)
+
+    @contextlib.contextmanager
+    def phase(self, label: str):
+        if not self.enabled:
+            yield
+            return
+        self._label = label
+        self._start = time.time()
+        self._stop.clear()
+        if self.spinner:
+            self._thread = threading.Thread(target=self._spin, daemon=True)
+            self._thread.start()
+        else:
+            print(f"{label}...", file=sys.stderr, flush=True)
+        try:
+            yield
+        finally:
+            elapsed = time.time() - self._start
+            if self.spinner:
+                self._stop.set()
+                if self._thread is not None:
+                    self._thread.join(timeout=1)
+                print(f"\r{label} done ({elapsed:.1f}s)  ", file=sys.stderr, flush=True)
+                print("", file=sys.stderr, flush=True)
+            else:
+                print(f"{label} done ({elapsed:.1f}s)", file=sys.stderr, flush=True)
 
 
 def now_iso() -> str:
@@ -2152,7 +2207,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="aimiser",
         description=f"{APP_NAME}: find the best currently-free coding models among OpenCode-connected providers.",
     )
-    parser.add_argument("--top", type=int, default=5, help="number of models to chart (default: 5)")
+    parser.add_argument("--top", type=int, default=8, help="number of models to chart (default: 8)")
     parser.add_argument("--refresh", action="store_true", help="ignore fresh caches and refetch network sources")
     parser.add_argument("--offline", action="store_true", help="use cached data only (no network requests)")
     parser.add_argument("--json", action="store_true", help="print machine-readable JSON instead of the chart")
@@ -2178,9 +2233,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{APP_NAME}: cannot create cache dir {CACHE_DIR}: {exc}", file=sys.stderr)
         return 1
 
+    progress = Progress(
+        enabled=not args.json,
+        spinner=(not args.json and sys.stderr.isatty()),
+    )
     try:
-        creds, providers_report, candidates = discover(ctx)
-        lib, candidates = evaluate_candidates(candidates, ctx)
+        with progress.phase("Discovering providers, free tiers and quotas"):
+            creds, providers_report, candidates = discover(ctx)
+        with progress.phase("Scoring models against Artificial Analysis"):
+            lib, candidates = evaluate_candidates(candidates, ctx)
         if args.include_exhausted:
             chart_candidates, exhausted_candidates = candidates, []
         else:
