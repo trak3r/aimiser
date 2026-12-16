@@ -21,7 +21,7 @@ Useful options:
 ./aimiser.py --json          # machine-readable output
 ./aimiser.py --verbose       # include providers, other models, scoring, sources, warnings
 ./aimiser.py --no-color      # disable ANSI colors
-./aimiser.py --skip-quota-probes   # don't send 1-token quota probes to Google/Groq/OpenCode
+./aimiser.py --skip-quota-probes   # don't send 1-token quota probes to Google/Groq
 ./aimiser.py --include-exhausted   # rank quota-exhausted routes anyway (default: exclude them)
 ```
 
@@ -45,7 +45,8 @@ Suggested cron schedule (daily and mid-day, when free quotas may reset/exhaust):
 - **Live quota checks** (exhausted routes are excluded from the chart and listed separately under "Exhausted today" with `--verbose`; `--include-exhausted` ranks them anyway):
   - `openrouter`: remaining daily free requests from the key-usage endpoint (account-wide pool).
   - `github-copilot`: `chat` quota snapshot governing the Free auto route (the `premium_interactions` pool reads 0/0 on Free plans and does not govern that route).
-  - `google` / `groq` / `opencode`: these providers publish no remaining-quota API for a key/token, so each free route gets one minimal 1-token probe request (HTTP 200 = usable; only a *verified* exhausted signal — Groq's zero remaining-requests header, Google's per-day `quotaId`, or OpenCode's explicit free-usage-limit error — excludes a route; any other 429 is "rate-limited right now" and anything inconclusive is kept as assumed-usable). Groq probes also read its `x-ratelimit-*` headers for exact remaining daily requests. Use `--skip-quota-probes` to disable probing; `--offline` never probes.
+  - `google` / `groq`: these providers publish no remaining-quota API for a key, so each free route gets one minimal 1-token probe request (HTTP 200 = usable; only a *verified* exhausted signal — Groq's zero remaining-requests header or Google's per-day `quotaId` — excludes a route; any other 429 is "rate-limited right now" and anything inconclusive is kept as assumed-usable). Groq probes also read its `x-ratelimit-*` headers for exact remaining daily requests. Use `--skip-quota-probes` to disable probing; `--offline` never probes.
+  - `opencode`: not probed. Its free gateways return the same `FreeUsageLimitError` with no credentials at all as with the connected account's token (only a bogus token differs, with a 401), so that error cannot verify this account's quota — it reflects a shared free-campaign pool. OpenCode routes are therefore assumed usable.
   - Policy: err on the side of assuming a route is good — a route is excluded only when exhaustion is positively verified right now (explicit zero from a live usage endpoint, or a verified probe signal above). Stale cached snapshots, ambiguous 429s, and inconclusive probes never exclude a route.
   - Credentials are read only from OpenCode's local credential store, sent only as `Authorization`/`x-goog-api-key` headers (never in URLs), never printed, logged, cached, or included in `--json` output; provider error text is redacted before display.
 - **Coding scores**: weighted composite of Artificial Analysis public benchmark data:
@@ -61,7 +62,7 @@ Suggested cron schedule (daily and mid-day, when free quotas may reset/exhaust):
 Cache location: `~/.cache/aimiser` (override with `AIMISER_CACHE_DIR`).
 - Provider/model snapshot, pricing/rate-limit docs, and AA leaderboard: 12 hours.
 - Individual AA model pages: 7 days.
-- Live quota checks run on each online invocation and are never cached: OpenRouter/Copilot usage endpoints, plus 1-token probes for Google/Groq/OpenCode free routes (see above; `--skip-quota-probes` opts out). A probe costs one tiny request against the route it checks and counts toward that route's free daily allowance.
+- Live quota checks run on each online invocation and are never cached: OpenRouter/Copilot usage endpoints, plus 1-token probes for Google/Groq free routes (see above; `--skip-quota-probes` opts out). A probe costs one tiny request against the route it checks and counts toward that route's free daily allowance.
 - Network failures fall back to stale cache with warnings; partial provider failures do not stop the report.
 
 Free-tier availability and quotas can change at any time. Treat the output as a research aid and verify with the provider before relying on a model for important work.

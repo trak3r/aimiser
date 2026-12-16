@@ -48,7 +48,6 @@ OR_QUOTA_TTL = 5 * 60               # unused (live lookup), kept for documentati
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) aimiser/1.0"
 
 URL_OPENCODE_CONSOLE_DOCS = "https://opencode.ai/docs/console/models.md"
-URL_OPENCODE_ZEN_CHAT = "https://opencode.ai/zen/v1/chat/completions"
 URL_OPENROUTER_KEY = "https://openrouter.ai/api/v1/key"
 URL_GROQ_CHAT = "https://api.groq.com/openai/v1/chat/completions"
 URL_GOOGLE_MODEL_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -296,19 +295,6 @@ def _header_int(headers: dict, name: str) -> int | None:
         return int(float(raw)) if raw is not None else None
     except (TypeError, ValueError):
         return None
-
-
-def _human_retry(seconds) -> str:
-    if not is_number(seconds) or seconds <= 0:
-        return ""
-    s = int(seconds)
-    if s < 60:
-        return f"{s}s"
-    if s < 3600:
-        return f"{s // 60}m"
-    if s < 86400:
-        return f"{s // 3600}h{s % 3600 // 60:02d}m"
-    return f"{s // 86400}d{(s % 86400) // 3600}h"
 
 
 def html_to_text(raw: str) -> str:
@@ -1118,21 +1104,22 @@ def rule_generic(pid, label, pmodels, ctx, creds):
 # Live quota probes for providers without a usage/quota endpoint
 #
 # OpenRouter and GitHub Copilot expose account usage directly and are handled
-# passively in their rules above. Google, Groq and OpenCode Zen do not publish
-# remaining quota for an API key/OAuth token, so (unless --skip-quota-probes
-# or --offline) each free candidate route gets one minimal 1-token request:
+# passively in their rules above. Google and Groq do not publish remaining
+# quota for an API key, so (unless --skip-quota-probes or --offline) each free
+# candidate route gets one minimal 1-token request:
 #   200             -> route currently usable ("ok")
-#   verified daily/pool exhaustion (explicit zero daily quota, or an explicit
-#                    free-usage-limit error) -> "exhausted" (excluded)
+#   verified daily exhaustion (explicit zero daily quota) -> "exhausted"
 #   any other 429   -> "limited" (flagged, but kept: exhaustion not verified)
 #   anything else   -> "unknown" (inconclusive; assumed usable, never excluded)
 # Policy: err on the side of assuming a route is good. A route is excluded
-# only when exhaustion is positively verified for that route right now.
+# only when exhaustion is positively verified for that route (and account)
+# right now. A signal that fires identically without credentials attributes
+# nothing to the connected account, so it never counts as verification.
 # Credentials travel only in Authorization/x-goog-api-key headers and are
 # redacted from every note/error string derived from a response.
 # ---------------------------------------------------------------------------
 
-PROBE_PROVIDERS = ("google", "groq", "opencode")
+PROBE_PROVIDERS = ("google", "groq")
 
 
 def _probe_error_fields(obj) -> tuple[str, str, str]:
@@ -1214,41 +1201,12 @@ def _probe_groq(model_id: str, key: str, secrets: list[str]) -> dict:
     return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}); assuming usable.", URL_GROQ_CHAT)
 
 
-def _probe_opencode(model_id: str, token: str, secrets: list[str]) -> dict:
-    payload = {
-        "model": model_id,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
-    }
-    status, hdrs, obj = http_post_json_live(
-        URL_OPENCODE_ZEN_CHAT, headers={"Authorization": f"Bearer {token}"}, payload=payload)
-    retry = _header_int(hdrs, "retry-after")
-    retry_txt = _human_retry(retry)
-    if status == 200:
-        return make_quota("ok", "Live probe OK; OpenCode does not report remaining free quota via API.",
-                          URL_OPENCODE_ZEN_CHAT, window="unknown")
-    if status == 429:
-        head, message, _qid = _probe_error_fields(obj)
-        # Only the explicit free-usage-limit error verifies pool exhaustion;
-        # any other 429 may be a transient per-minute limit, so keep the
-        # route and flag it as limited instead of excluding it.
-        pool = "FreeUsageLimit" in head or "Free usage limit" in _redact(message, secrets)
-        if pool:
-            note = "OpenCode free usage limit reached"
-            if retry_txt:
-                note += f"; resets in ~{retry_txt}"
-            return make_quota("exhausted", _redact(note + ".", secrets), URL_OPENCODE_ZEN_CHAT,
-                              window="pool")
-        note = "OpenCode rate-limited right now (HTTP 429); exhaustion not verified"
-        if retry_txt:
-            note += f"; retry in ~{retry_txt}"
-        return make_quota("limited", _redact(note + ".", secrets), URL_OPENCODE_ZEN_CHAT,
-                          window="unknown")
-    if status in (401, 403):
-        return make_quota("unknown", f"Quota probe inconclusive (HTTP {status}; stored credential may not be a Zen API key); assuming usable.",
-                          URL_OPENCODE_ZEN_CHAT)
-    return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}); assuming usable.",
-                      URL_OPENCODE_ZEN_CHAT)
+# NOTE: OpenCode is deliberately NOT probed. Its free gateways return the
+# same FreeUsageLimitError (HTTP 429) with no credentials at all as with the
+# connected account's token (verified 2026-12-16 on both the Zen gateway and
+# the app's inference endpoint; only a bogus token differs, with a 401), so
+# that error reflects a shared free-campaign pool and cannot verify this
+# account's quota. OpenCode routes are therefore assumed usable.
 
 
 def probe_candidate_quota(pid: str, model_id: str, creds: dict) -> dict | None:
@@ -1262,11 +1220,6 @@ def probe_candidate_quota(pid: str, model_id: str, creds: dict) -> dict | None:
     if pid == "groq":
         key = _cred_value(creds, pid, "key", "apiKey", "access", "token")
         return _probe_groq(model_id, key, secrets) if key else None
-    if pid == "opencode":
-        # OpenCode auth stores an OAuth access token; a Zen API key ("key")
-        # configured via `opencode auth login` is also accepted by the gateway.
-        token = _cred_value(creds, pid, "access", "key", "token")
-        return _probe_opencode(model_id, token, secrets) if token else None
     return None
 
 
@@ -2076,7 +2029,7 @@ def render_report(providers_report, groups, top_n, use_color, ctx, verbose: bool
         "",
         color("SOURCES & CACHE", "bold", use_color),
         "  OpenCode live provider/model catalog · provider pricing/limits docs · Artificial Analysis public leaderboard/model pages.",
-        "  Quota: OpenRouter/Copilot usage APIs are checked live; Google/Groq/OpenCode get one 1-token probe per free route",
+        "  Quota: OpenRouter/Copilot usage APIs are checked live; Google/Groq get one 1-token probe per free route (OpenCode is not probed: its gateways return the same free-limit error unauthenticated, so it cannot verify account quota)",
         "  (skip with --skip-quota-probes). Exhausted routes are excluded from the chart and listed separately (--include-exhausted to rank them).",
         f"  Cache: {CACHE_DIR} (docs/leaderboard 12h; AA model pages 7d). Use --refresh to bypass cache, --offline for cache-only.",
         "  Free-tier availability and limits can change at any time; verify with the provider before relying on it.",
@@ -2197,7 +2150,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verbose", action="store_true", help="show providers, other models, scoring, sources, and warnings")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     parser.add_argument("--skip-quota-probes", action="store_true",
-                        help="do not send 1-token quota probes to Google/Groq/OpenCode (providers without a usage API); OpenRouter/Copilot are still checked passively")
+                        help="do not send 1-token quota probes to Google/Groq (providers without a usage API); OpenRouter/Copilot are still checked passively")
     parser.add_argument("--include-exhausted", action="store_true",
                         help="rank quota-exhausted routes in the chart instead of listing them separately as not recommended")
     args = parser.parse_args(argv)
