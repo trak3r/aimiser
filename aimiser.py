@@ -794,7 +794,9 @@ def rule_google(pid, label, pmodels, ctx, creds):
             ))
     summary = (
         f"{len(free)} free-tier models parsed from Google pricing docs; free-tier rate limits vary by "
-        "model/account (check AI Studio), some prompts may be used to improve products."
+        "model/account (check AI Studio), some prompts may be used to improve products. "
+        "Quota checks here cover only the AI Studio API-key pool OpenCode routes through; "
+        "Antigravity's weekly agent quota (and Vertex AI quota) are separate pools and are not checked."
     )
     return free, summary, URL_GOOGLE_PRICING, "ok" if free else "none-found"
 
@@ -1162,6 +1164,11 @@ def _probe_google(model_id: str, key: str, secrets: list[str]) -> dict:
             else "Google rate-limited right now; daily exhaustion not verified")
         note = label + (f" [{quota_id}]" if quota_id else "") + "."
         return make_quota(qstatus, _redact(note, secrets), URL_GOOGLE_MODEL_BASE, window=window)
+    if status == 503:
+        # Verified unavailable right now (model high demand), though not
+        # verified quota exhaustion: keep the route, flag it as limited.
+        return make_quota("limited", "Google model unavailable right now (HTTP 503, high demand); daily quota not verified.",
+                          URL_GOOGLE_MODEL_BASE, window="unknown")
     return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}); assuming usable.",
                       URL_GOOGLE_MODEL_BASE)
 
@@ -1910,6 +1917,8 @@ def render_group_chart(groups: list[dict], top_n: int, use_color: bool, verbose:
             note = (note + "; " if note else "") + "QUOTA EXHAUSTED" + (f" — {q_note}" if q_note else "")
         elif quota.get("status") == "limited" and q_note:
             note = (note + "; " if note else "") + f"rate-limited now — {q_note}"
+        elif quota.get("status") == "unknown" and q_note:
+            note = (note + "; " if note else "") + f"quota unverified — {q_note}"
         if note:
             for nline in wrap_prefixed(note, "      └ ", TERMINAL_WIDTH):
                 lines.append(color(nline, "dim", use_color))
