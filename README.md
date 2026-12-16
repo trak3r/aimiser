@@ -21,6 +21,8 @@ Useful options:
 ./aimiser.py --json          # machine-readable output
 ./aimiser.py --verbose       # include providers, other models, scoring, sources, warnings
 ./aimiser.py --no-color      # disable ANSI colors
+./aimiser.py --skip-quota-probes   # don't send 1-token quota probes to Google/Groq/OpenCode
+./aimiser.py --include-exhausted   # rank quota-exhausted routes anyway (default: exclude them)
 ```
 
 Suggested cron schedule (daily and mid-day, when free quotas may reset/exhaust):
@@ -40,6 +42,11 @@ Suggested cron schedule (daily and mid-day, when free quotas may reset/exhaust):
   - `github-copilot`: verifies the connected Copilot plan and quotas; on a Free plan maps OpenCode's `auto` model to Copilot's free auto route when advertised.
   - `mistral` / `ollama-cloud`: reported as no free API tier with a reason when docs say so.
   - Any other connected provider: generic zero-cost model detection with a warning to verify terms.
+- **Live quota checks** (exhausted routes are excluded from the chart and listed separately under "Exhausted today" with `--verbose`; `--include-exhausted` ranks them anyway):
+  - `openrouter`: remaining daily free requests from the key-usage endpoint (account-wide pool).
+  - `github-copilot`: `chat` quota snapshot governing the Free auto route (the `premium_interactions` pool reads 0/0 on Free plans and does not govern that route).
+  - `google` / `groq` / `opencode`: these providers publish no remaining-quota API for a key/token, so each free route gets one minimal 1-token probe request (HTTP 200 = usable, 429 = exhausted/limited, anything else = inconclusive and kept with a "quota unknown" note). Groq probes also read its `x-ratelimit-*` headers for exact remaining daily requests. Use `--skip-quota-probes` to disable probing; `--offline` never probes.
+  - Credentials are read only from OpenCode's local credential store, sent only as `Authorization`/`x-goog-api-key` headers (never in URLs), never printed, logged, cached, or included in `--json` output; provider error text is redacted before display.
 - **Coding scores**: weighted composite of Artificial Analysis public benchmark data:
   - FrontierCode-AA 2.0 (fallback FrontierCode) — 40%
   - Terminal-Bench 4.1 (fallback 4.0) — 35%
@@ -53,7 +60,7 @@ Suggested cron schedule (daily and mid-day, when free quotas may reset/exhaust):
 Cache location: `~/.cache/aimiser` (override with `AIMISER_CACHE_DIR`).
 - Provider/model snapshot, pricing/rate-limit docs, and AA leaderboard: 12 hours.
 - Individual AA model pages: 7 days.
-- Live quota checks (OpenRouter/Copilot) run on each online invocation.
+- Live quota checks run on each online invocation and are never cached: OpenRouter/Copilot usage endpoints, plus 1-token probes for Google/Groq/OpenCode free routes (see above; `--skip-quota-probes` opts out). A probe costs one tiny request against the route it checks and counts toward that route's free daily allowance.
 - Network failures fall back to stale cache with warnings; partial provider failures do not stop the report.
 
 Free-tier availability and quotas can change at any time. Treat the output as a research aid and verify with the provider before relying on a model for important work.

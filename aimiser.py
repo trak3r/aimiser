@@ -48,7 +48,10 @@ OR_QUOTA_TTL = 5 * 60               # unused (live lookup), kept for documentati
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) aimiser/1.0"
 
 URL_OPENCODE_CONSOLE_DOCS = "https://opencode.ai/docs/console/models.md"
+URL_OPENCODE_ZEN_CHAT = "https://opencode.ai/zen/v1/chat/completions"
 URL_OPENROUTER_KEY = "https://openrouter.ai/api/v1/key"
+URL_GROQ_CHAT = "https://api.groq.com/openai/v1/chat/completions"
+URL_GOOGLE_MODEL_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
 URL_GOOGLE_PRICING = "https://ai.google.dev/gemini-api/docs/pricing"
 URL_GROQ_LIMITS = "https://console.groq.com/docs/rate-limits"
 URL_MISTRAL_TIERS = "https://docs.mistral.ai/deployment/laplateforme/tier/"
@@ -206,6 +209,106 @@ def http_json_live(url: str, headers: dict | None = None, timeout: int = 15):
     req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _parse_json_safe(raw: bytes):
+    try:
+        return json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def http_post_json_live(url: str, headers: dict | None = None, payload: dict | None = None, timeout: int = 15):
+    """POST JSON and return (status, lower-cased headers, parsed body).
+
+    Auth is sent only in headers supplied by the caller -- never in the URL,
+    never logged, and never cached. Network errors return status=None so
+    callers can treat the result as inconclusive rather than exhausted.
+    """
+    req_headers = {"User-Agent": UA, "Accept": "application/json", "Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    data = json.dumps(payload or {}).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, hdrs, _parse_json_safe(resp.read(65536))
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        try:
+            raw = exc.read(65536)
+        except Exception:  # noqa: BLE001
+            raw = b""
+        return exc.code, hdrs, _parse_json_safe(raw)
+    except Exception:  # noqa: BLE001
+        return None, {}, None
+
+
+def make_quota(status: str = "unknown", note: str = "", source: str = "",
+               remaining=None, limit=None, window=None) -> dict:
+    """Live quota state for one provider/model route. Contains no secrets."""
+    return {
+        "status": status,
+        "note": note,
+        "source": source,
+        "remaining": remaining,
+        "limit": limit,
+        "window": window,
+        "checked_at": now_iso() if status != "unknown" else None,
+    }
+
+
+def quota_exhausted(cand: dict) -> bool:
+    return ((cand.get("quota") or {}).get("status") == "exhausted")
+
+
+def _redact(text, secrets) -> str:
+    """Strip any credential values that might appear in provider error text."""
+    out = str(text or "")
+    for secret in secrets or []:
+        if isinstance(secret, str) and len(secret) >= 8:
+            out = out.replace(secret, "***")
+    return out
+
+
+def _cred_secrets(creds: dict, pid: str | None) -> list[str]:
+    entry = (creds or {}).get(pid or "") or {}
+    if not isinstance(entry, dict):
+        return []
+    return [v for v in entry.values() if isinstance(v, str) and len(v) >= 8]
+
+
+def _cred_value(creds: dict, pid: str, *fields: str) -> str | None:
+    entry = (creds or {}).get(pid) or {}
+    if not isinstance(entry, dict):
+        return None
+    for field in fields:
+        value = entry.get(field)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _header_int(headers: dict, name: str) -> int | None:
+    raw = (headers or {}).get(name)
+    try:
+        return int(float(raw)) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _human_retry(seconds) -> str:
+    if not is_number(seconds) or seconds <= 0:
+        return ""
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h{s % 3600 // 60:02d}m"
+    return f"{s // 86400}d{(s % 86400) // 3600}h"
 
 
 def html_to_text(raw: str) -> str:
@@ -451,6 +554,7 @@ def make_candidate(
     free_details: str = "",
     source: str = "",
     match_slug: str | None = None,
+    quota: dict | None = None,
 ) -> dict:
     if model:
         model_id = model_id or model.get("id") or model.get("modelID")
@@ -468,6 +572,7 @@ def make_candidate(
         "free_details": (free_details or free_note).strip(),
         "source": source,
         "match_slug": match_slug,
+        "quota": quota or make_quota(),
     }
 
 
@@ -589,9 +694,23 @@ def openrouter_quota_note(quota: dict | None) -> str:
     return ""
 
 
+def openrouter_candidate_quota(quota: dict | None) -> dict:
+    if not quota:
+        return make_quota("unknown", "Live OpenRouter quota unavailable.", URL_OPENROUTER_KEY)
+    rem, lim = quota.get("remaining"), quota.get("limit")
+    note = openrouter_quota_note(quota)
+    if is_number(rem) and rem == 0:
+        return make_quota("exhausted", note or "Daily free-model quota exhausted.",
+                          URL_OPENROUTER_KEY, remaining=rem, limit=lim, window="day")
+    if is_number(rem):
+        return make_quota("ok", note, URL_OPENROUTER_KEY, remaining=rem, limit=lim, window="day")
+    return make_quota("unknown", note, URL_OPENROUTER_KEY, remaining=rem, limit=lim, window="day")
+
+
 def rule_openrouter(pid, label, pmodels, ctx, creds):
     quota = get_openrouter_quota(ctx, creds)
     qnote = openrouter_quota_note(quota)
+    cand_quota = openrouter_candidate_quota(quota)
     router_ids = {"openrouter/auto", "openrouter/fusion", "openrouter/pareto-code"}
     free = []
     for m in pmodels:
@@ -611,6 +730,7 @@ def rule_openrouter(pid, label, pmodels, ctx, creds):
             free_note=note,
             free_details=f"OpenRouter free model route ({mid}); {qnote or 'rate-limited free tier'}.",
             source=URL_OPENROUTER_KEY,
+            quota=dict(cand_quota),
         ))
     if quota and is_number(quota.get("remaining")) and quota.get("remaining") == 0:
         qsummary = f"Daily free-model quota exhausted ({qnote})."
@@ -895,6 +1015,35 @@ def copilot_quota_note(meta: dict) -> str:
     return ", ".join(parts)
 
 
+def copilot_candidate_quota(meta: dict) -> dict:
+    """Quota governing the Copilot Free auto route.
+
+    The free auto route is served from the `chat` pool, not the
+    `premium_interactions` pool (which can legitimately read 0/0 on a Free
+    plan), so only the chat snapshot decides exhaustion here.
+    """
+    quotas = meta.get("quotas") or {}
+    snap = quotas.get("chat") if isinstance(quotas.get("chat"), dict) else None
+    source = "https://api.github.com/copilot_internal/user"
+    checked = meta.get("fetched_at")
+    if snap is None:
+        q = make_quota("unknown", copilot_quota_note(meta), source)
+        q["checked_at"] = q["checked_at"] or checked
+        return q
+    rem, ent = snap.get("remaining"), snap.get("entitlement")
+    note = copilot_quota_note(meta) or "Copilot chat quota snapshot unavailable."
+    if snap.get("unlimited"):
+        q = make_quota("ok", note, source, remaining=rem, limit=ent, window="chat")
+    elif is_number(rem) and rem == 0:
+        q = make_quota("exhausted", note, source, remaining=rem, limit=ent, window="chat")
+    elif is_number(rem):
+        q = make_quota("ok", note, source, remaining=rem, limit=ent, window="chat")
+    else:
+        q = make_quota("unknown", note, source, remaining=rem, limit=ent, window="chat")
+    q["checked_at"] = checked or q["checked_at"]
+    return q
+
+
 def rule_github_copilot(pid, label, pmodels, ctx, creds):
     meta = load_copilot_meta(ctx, creds)
     if not meta:
@@ -927,6 +1076,7 @@ def rule_github_copilot(pid, label, pmodels, ctx, creds):
         f"'{route_name}' (API id: {(route or {}).get('id', 'unknown')})."
         + (f" Live quota snapshot: {qnote}." if qnote else "")
     )
+    cand_quota = copilot_candidate_quota(meta)
     cand = make_candidate(
         pid, label, auto_model,
         display_name=f"Auto → {route_name}" if route else "Auto",
@@ -935,9 +1085,13 @@ def rule_github_copilot(pid, label, pmodels, ctx, creds):
         free_details=details,
         source="https://api.github.com/copilot_internal/user",
         match_slug=match_slug or None,
+        quota=cand_quota,
     )
+    exhausted = cand_quota.get("status") == "exhausted"
     summary = "Copilot Free verified" + (f"; live quota: {qnote}." if qnote else ".")
-    return [cand], summary, "https://api.github.com/copilot_internal/user", "ok"
+    if exhausted:
+        summary += " Chat quota exhausted; route excluded from recommendations."
+    return [cand], summary, "https://api.github.com/copilot_internal/user", "exhausted" if exhausted else "ok"
 
 
 def rule_generic(pid, label, pmodels, ctx, creds):
@@ -951,6 +1105,183 @@ def rule_generic(pid, label, pmodels, ctx, creds):
         for m in pmodels if is_zero_cost(m) and is_coding_capable(m)
     ]
     return free, f"Generic zero-cost detection ({len(free)} model{'s' if len(free) != 1 else ''}); verify provider terms.", "OpenCode live model catalog", "ok" if free else "none-found"
+
+
+# ---------------------------------------------------------------------------
+# Live quota probes for providers without a usage/quota endpoint
+#
+# OpenRouter and GitHub Copilot expose account usage directly and are handled
+# passively in their rules above. Google, Groq and OpenCode Zen do not publish
+# remaining quota for an API key/OAuth token, so (unless --skip-quota-probes
+# or --offline) each free candidate route gets one minimal 1-token request:
+#   200            -> route currently usable ("ok")
+#   429 quota error -> "exhausted" (daily/pool) or "limited" (per-minute)
+#   anything else  -> "unknown" (inconclusive; never treated as exhausted)
+# Credentials travel only in Authorization/x-goog-api-key headers and are
+# redacted from every note/error string derived from a response.
+# ---------------------------------------------------------------------------
+
+PROBE_PROVIDERS = ("google", "groq", "opencode")
+
+
+def _probe_error_fields(obj) -> tuple[str, str, str]:
+    """Return (code/status/type text, message, quota_id) from an error body."""
+    err = obj.get("error") if isinstance(obj, dict) else None
+    if not isinstance(err, dict):
+        return "", "", ""
+    head = " ".join(str(err.get(k) or "") for k in ("code", "status", "type"))
+    quota_id = ""
+    for detail in err.get("details") or []:
+        if isinstance(detail, dict) and detail.get("quotaId"):
+            quota_id = str(detail["quotaId"])
+            break
+    return head.strip(), str(err.get("message") or ""), quota_id
+
+
+def _probe_google(model_id: str, key: str, secrets: list[str]) -> dict:
+    url = URL_GOOGLE_MODEL_BASE + model_id + ":generateContent"
+    payload = {
+        "contents": [{"parts": [{"text": "ping"}]}],
+        "generationConfig": {"maxOutputTokens": 1, "temperature": 0},
+    }
+    status, _hdrs, obj = http_post_json_live(url, headers={"x-goog-api-key": key}, payload=payload)
+    if status == 200:
+        return make_quota("ok", "Live probe OK; Google does not report remaining quota via API.",
+                          URL_GOOGLE_MODEL_BASE, window="unknown")
+    if status == 429:
+        _head, message, quota_id = _probe_error_fields(obj)
+        quota_id = _redact(quota_id, secrets)
+        if "PerDay" in quota_id:
+            qstatus, window = "exhausted", "day"
+        elif "PerMinute" in quota_id:
+            qstatus, window = "limited", "minute"
+        else:
+            qstatus, window = "exhausted", "unknown"
+        label = "Google daily quota exhausted" if window == "day" else (
+            "Google per-minute quota exhausted right now" if window == "minute" else "Google quota exhausted (429)")
+        note = label + (f" [{quota_id}]" if quota_id else "") + "."
+        return make_quota(qstatus, _redact(note, secrets), URL_GOOGLE_MODEL_BASE, window=window)
+    return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}).",
+                      URL_GOOGLE_MODEL_BASE)
+
+
+def _probe_groq(model_id: str, key: str, secrets: list[str]) -> dict:
+    payload = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "temperature": 0,
+    }
+    status, hdrs, _obj = http_post_json_live(
+        URL_GROQ_CHAT, headers={"Authorization": f"Bearer {key}"}, payload=payload)
+    rem_req = _header_int(hdrs, "x-ratelimit-remaining-requests")
+    lim_req = _header_int(hdrs, "x-ratelimit-limit-requests")
+    rem_tok = _header_int(hdrs, "x-ratelimit-remaining-tokens")
+    lim_tok = _header_int(hdrs, "x-ratelimit-limit-tokens")
+    reset_req = str(hdrs.get("x-ratelimit-reset-requests") or "")
+    if status == 200 or status == 429:
+        if rem_req is not None and lim_req is not None and rem_req == 0:
+            note = f"Groq daily requests exhausted (0/{lim_req} left today"
+            if re.fullmatch(r"[0-9hms.]+", reset_req):
+                note += f"; resets in {reset_req}"
+            return make_quota("exhausted", _redact(note + ").", secrets), URL_GROQ_CHAT,
+                              remaining=rem_req, limit=lim_req, window="day")
+        if rem_tok is not None and rem_tok == 0:
+            note = f"Groq tokens-per-minute exhausted right now (0/{lim_tok or '?'} left this minute)."
+            return make_quota("limited", _redact(note, secrets), URL_GROQ_CHAT,
+                              remaining=rem_tok, limit=lim_tok, window="minute")
+        if status == 429:
+            return make_quota("limited", "Groq rate-limited right now (HTTP 429).", URL_GROQ_CHAT,
+                              remaining=rem_req, limit=lim_req, window="unknown")
+        note = ""
+        if rem_req is not None and lim_req is not None:
+            note = f"{rem_req}/{lim_req} free requests left today."
+        return make_quota("ok", note, URL_GROQ_CHAT, remaining=rem_req, limit=lim_req, window="day")
+    return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}).", URL_GROQ_CHAT)
+
+
+def _probe_opencode(model_id: str, token: str, secrets: list[str]) -> dict:
+    payload = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+    }
+    status, hdrs, obj = http_post_json_live(
+        URL_OPENCODE_ZEN_CHAT, headers={"Authorization": f"Bearer {token}"}, payload=payload)
+    retry = _header_int(hdrs, "retry-after")
+    retry_txt = _human_retry(retry)
+    if status == 200:
+        return make_quota("ok", "Live probe OK; OpenCode does not report remaining free quota via API.",
+                          URL_OPENCODE_ZEN_CHAT, window="unknown")
+    if status == 429:
+        head, message, _qid = _probe_error_fields(obj)
+        pool = "FreeUsageLimit" in head or "Free usage limit" in _redact(message, secrets)
+        note = "OpenCode free usage limit reached" if pool else "OpenCode quota exhausted (HTTP 429)"
+        if retry_txt:
+            note += f"; resets in ~{retry_txt}"
+        return make_quota("exhausted", _redact(note + ".", secrets), URL_OPENCODE_ZEN_CHAT,
+                          window="pool" if pool else "unknown")
+    if status in (401, 403):
+        return make_quota("unknown", f"Quota probe inconclusive (HTTP {status}; stored credential may not be a Zen API key).",
+                          URL_OPENCODE_ZEN_CHAT)
+    return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}).",
+                      URL_OPENCODE_ZEN_CHAT)
+
+
+def probe_candidate_quota(pid: str, model_id: str, creds: dict) -> dict | None:
+    """One minimal live probe for a route; None means no probe was possible."""
+    if not model_id:
+        return None
+    secrets = _cred_secrets(creds, pid)
+    if pid == "google":
+        key = _cred_value(creds, pid, "key", "apiKey", "access", "token")
+        return _probe_google(model_id, key, secrets) if key else None
+    if pid == "groq":
+        key = _cred_value(creds, pid, "key", "apiKey", "access", "token")
+        return _probe_groq(model_id, key, secrets) if key else None
+    if pid == "opencode":
+        # OpenCode auth stores an OAuth access token; a Zen API key ("key")
+        # configured via `opencode auth login` is also accepted by the gateway.
+        token = _cred_value(creds, pid, "access", "key", "token")
+        return _probe_opencode(model_id, token, secrets) if token else None
+    return None
+
+
+def apply_quota_probes(candidates: list[dict], creds: dict, ctx: dict) -> None:
+    """Fill in live quota for probed providers, deduped by (provider, model)."""
+    if ctx.get("offline") or ctx.get("skip_quota_probes"):
+        return
+    keys: dict[tuple[str, str], None] = {}
+    for cand in candidates:
+        pid = cand.get("provider_id") or ""
+        if pid not in PROBE_PROVIDERS:
+            continue
+        if ((cand.get("quota") or {}).get("status") or "unknown") != "unknown":
+            continue
+        model_id = cand.get("model_id") or ""
+        if model_id:
+            keys[(pid, model_id)] = None
+    if not keys:
+        return
+    results: dict[tuple[str, str], dict] = {}
+
+    def run(key: tuple[str, str]):
+        pid, model_id = key
+        return key, probe_candidate_quota(pid, model_id, creds)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = {pool.submit(run, key): key for key in keys}
+        for fut in as_completed(futures):
+            try:
+                key, quota = fut.result()
+            except Exception:  # noqa: BLE001 - a failed probe stays "unknown"
+                continue
+            if quota:
+                results[key] = quota
+    for cand in candidates:
+        quota = results.get((cand.get("provider_id") or "", cand.get("model_id") or ""))
+        if quota:
+            cand["quota"] = dict(quota)
 
 
 PROVIDER_RULES = {
@@ -1436,6 +1767,7 @@ def serialize_candidate(cand: dict) -> dict:
             "details": cand.get("free_details"),
             "source": cand.get("source"),
         },
+        "quota": cand.get("quota") or make_quota(),
     }
 
 
@@ -1461,6 +1793,7 @@ def build_groups(candidates: list[dict]) -> list[dict]:
             "provider_id": primary.get("provider_id"),
             "free_note": primary.get("free_note") or "",
             "context": primary.get("context"),
+            "quota": primary.get("quota") or make_quota(),
         })
 
     groups.sort(
@@ -1487,6 +1820,7 @@ def serialize_group(group: dict) -> dict:
             "free_note": alt.get("free_note"),
             "context": alt.get("context"),
             "source": alt.get("source"),
+            "quota": alt.get("quota") or make_quota(),
         }
         for alt in group.get("alternatives", [])
     ]
@@ -1508,7 +1842,7 @@ def render_provider_table(providers_report, use_color: bool) -> list[str]:
         free = p.get("free_count", 0)
         free_txt = f"{free} free model" + ("" if free == 1 else "s")
         status = p.get("status")
-        status_color = {"ok": "green", "no-free-tier": "yellow", "exhausted": "red", "error": "red"}.get(status, "dim")
+        status_color = {"ok": "green", "no-free-tier": "yellow", "partial": "yellow", "exhausted": "red", "error": "red"}.get(status, "dim")
         line = (
             f"  {name:<{width}}  "
             + color(f"{free_txt:<{free_w}}", status_color, use_color)
@@ -1594,6 +1928,12 @@ def render_group_chart(groups: list[dict], top_n: int, use_color: bool, verbose:
                     seen.add(p)
             if alt_names:
                 note = (note + "; " if note else "") + "also free via " + ", ".join(alt_names)
+        quota = g.get("quota") or {}
+        q_note = str(quota.get("note") or "")
+        if quota.get("status") == "exhausted":
+            note = (note + "; " if note else "") + "QUOTA EXHAUSTED" + (f" — {q_note}" if q_note else "")
+        elif quota.get("status") == "limited" and q_note:
+            note = (note + "; " if note else "") + f"rate-limited now — {q_note}"
         if note:
             for nline in wrap_prefixed(note, "      └ ", TERMINAL_WIDTH):
                 lines.append(color(nline, "dim", use_color))
@@ -1655,9 +1995,36 @@ def render_other_models(groups: list[dict], top_n: int, use_color: bool) -> list
     return lines
 
 
-def render_report(providers_report, groups, top_n, use_color, ctx, verbose: bool = False) -> str:
+def render_exhausted_models(groups: list[dict], use_color: bool) -> list[str]:
+    if not groups:
+        return []
+    lines = ["", color(f"EXHAUSTED TODAY — NOT RECOMMENDED ({len(groups)})", "red", use_color)]
+    p_width = max([len("provider"), len("github-copilot")] + [len(str(g.get("provider") or "")) for g in groups])
+    m_width = min(42, max([len("model"), 20] + [len(str(g.get("display_name") or "")) for g in groups]))
+    for g in groups:
+        score = g["coding_score"]
+        score_txt = f"{score:5.1f}" if score is not None else "    —"
+        model = str(g.get("display_name") or "")
+        if len(model) > m_width:
+            model = model[: m_width - 1] + "…"
+        line = f"  {str(g.get('provider')):<{p_width}}  {model:<{m_width}}  {score_txt:>5}"
+        q_note = str(((g.get("quota") or {}).get("note") or "")).strip()
+        suffix = q_note or "quota exhausted"
+        line += color(f"  · {suffix}", "red", use_color)
+        lines.append(line)
+    lines.append(color("  Exhausted routes are excluded above; use --include-exhausted to rank them anyway.", "dim", use_color))
+    return lines
+
+
+def render_report(providers_report, groups, top_n, use_color, ctx, verbose: bool = False, exhausted_groups: list[dict] | None = None) -> str:
+    exhausted_groups = exhausted_groups or []
     if not verbose:
-        return "\n".join(render_group_chart(groups, top_n, use_color, verbose=False)) + "\n"
+        lines = render_group_chart(groups, top_n, use_color, verbose=False)
+        if exhausted_groups:
+            lines.append(color(
+                f"  ({len(exhausted_groups)} exhausted route(s) excluded — run with --verbose to list them.)",
+                "yellow", use_color))
+        return "\n".join(lines) + "\n"
 
     lines = []
     title = f"{APP_NAME} v{VERSION} — Free Coding Model Scout"
@@ -1675,6 +2042,7 @@ def render_report(providers_report, groups, top_n, use_color, ctx, verbose: bool
     lines.append("")
     lines.extend(render_group_chart(groups, top_n, use_color, verbose=True))
     lines.extend(render_other_models(groups, top_n, use_color))
+    lines.extend(render_exhausted_models(exhausted_groups, use_color))
     lines.append("")
     lines.extend([
         color("SCORING", "bold", use_color),
@@ -1685,6 +2053,8 @@ def render_report(providers_report, groups, top_n, use_color, ctx, verbose: bool
         "",
         color("SOURCES & CACHE", "bold", use_color),
         "  OpenCode live provider/model catalog · provider pricing/limits docs · Artificial Analysis public leaderboard/model pages.",
+        "  Quota: OpenRouter/Copilot usage APIs are checked live; Google/Groq/OpenCode get one 1-token probe per free route",
+        "  (skip with --skip-quota-probes). Exhausted routes are excluded from the chart and listed separately (--include-exhausted to rank them).",
         f"  Cache: {CACHE_DIR} (docs/leaderboard 12h; AA model pages 7d). Use --refresh to bypass cache, --offline for cache-only.",
         "  Free-tier availability and limits can change at any time; verify with the provider before relying on it.",
     ])
@@ -1758,6 +2128,37 @@ def discover(ctx: dict) -> tuple[dict, list[dict], list[dict]]:
             "source": source,
             "status": status,
         })
+
+    # Live quota: passive usage endpoints already ran inside the OpenRouter /
+    # Copilot rules; probe the remaining providers, then reflect exhaustion in
+    # each provider's summary (free_count counts only currently usable routes).
+    apply_quota_probes(all_candidates, creds, ctx)
+    for rep in providers_report:
+        pid = rep["id"]
+        mine = [c for c in all_candidates if c.get("provider_id") == pid]
+        exhausted_n = sum(1 for c in mine if quota_exhausted(c))
+        limited_n = sum(1 for c in mine if ((c.get("quota") or {}).get("status") == "limited"))
+        active_n = len(mine) - exhausted_n
+        rep["free_count"] = active_n
+        rep["exhausted_count"] = exhausted_n
+        rep["limited_count"] = limited_n
+        if not mine:
+            rep["quota_status"] = "unknown"
+        elif exhausted_n and active_n == 0:
+            rep["quota_status"] = "exhausted"
+            if rep["status"] == "ok":
+                rep["status"] = "exhausted"
+            rep["note"] = (rep["note"] or "").rstrip() + " All routes currently quota-exhausted and excluded."
+        elif exhausted_n:
+            rep["quota_status"] = "partial"
+            rep["status"] = "partial"
+            rep["note"] = (rep["note"] or "").rstrip() + f" ({exhausted_n} route(s) currently exhausted and excluded.)"
+        elif any(((c.get("quota") or {}).get("status") in ("ok", "limited")) for c in mine):
+            rep["quota_status"] = "ok"
+        else:
+            rep["quota_status"] = "unknown"
+        if limited_n and rep["quota_status"] == "ok":
+            rep["note"] = (rep["note"] or "").rstrip() + f" ({limited_n} route(s) rate-limited right now.)"
     return creds, providers_report, all_candidates
 
 
@@ -1772,11 +2173,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="print machine-readable JSON instead of the chart")
     parser.add_argument("--verbose", action="store_true", help="show providers, other models, scoring, sources, and warnings")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
+    parser.add_argument("--skip-quota-probes", action="store_true",
+                        help="do not send 1-token quota probes to Google/Groq/OpenCode (providers without a usage API); OpenRouter/Copilot are still checked passively")
+    parser.add_argument("--include-exhausted", action="store_true",
+                        help="rank quota-exhausted routes in the chart instead of listing them separately as not recommended")
     args = parser.parse_args(argv)
     if args.top < 1:
         parser.error("--top must be at least 1")
 
-    ctx = {"refresh": args.refresh, "offline": args.offline}
+    ctx = {
+        "refresh": args.refresh,
+        "offline": args.offline,
+        "skip_quota_probes": args.skip_quota_probes,
+        "include_exhausted": args.include_exhausted,
+    }
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -1786,7 +2196,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         creds, providers_report, candidates = discover(ctx)
         lib, candidates = evaluate_candidates(candidates, ctx)
-        groups = build_groups(candidates)
+        if args.include_exhausted:
+            chart_candidates, exhausted_candidates = candidates, []
+        else:
+            chart_candidates = [c for c in candidates if not quota_exhausted(c)]
+            exhausted_candidates = [c for c in candidates if quota_exhausted(c)]
+        groups = build_groups(chart_candidates)
+        exhausted_groups = build_groups(exhausted_candidates) if exhausted_candidates else []
         top_n = min(args.top, len(groups)) if groups else args.top
     except Exception as exc:  # noqa: BLE001
         print(f"{APP_NAME}: fatal error: {exc}", file=sys.stderr)
@@ -1812,15 +2228,21 @@ def main(argv: list[str] | None = None) -> int:
                 },
             },
             "providers": providers_report,
+            "quota": {
+                "probes_skipped": bool(args.skip_quota_probes or args.offline),
+                "exhausted_included_in_ranking": bool(args.include_exhausted),
+                "exhausted_count": len(exhausted_candidates),
+            },
             "top": [serialize_group(g) for g in groups[:top_n]],
             "models": [serialize_group(g) for g in groups],
+            "exhausted": [serialize_group(g) for g in exhausted_groups],
             "warnings": WARNINGS,
             "cache_dir": str(CACHE_DIR),
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    report = render_report(providers_report, groups, top_n, use_color, ctx, verbose=args.verbose)
+    report = render_report(providers_report, groups, top_n, use_color, ctx, verbose=args.verbose, exhausted_groups=exhausted_groups)
     sys.stdout.write(report)
     return 0
 
