@@ -992,6 +992,7 @@ def load_copilot_meta(ctx: dict, creds: dict) -> dict | None:
             "free_routes": free_routes,
         }
         write_json_atomic(cache_file, meta)
+        meta["_live"] = True  # set after caching so the cache file stays clean
         return meta
     except Exception as exc:  # noqa: BLE001
         if cached:
@@ -1020,7 +1021,10 @@ def copilot_candidate_quota(meta: dict) -> dict:
 
     The free auto route is served from the `chat` pool, not the
     `premium_interactions` pool (which can legitimately read 0/0 on a Free
-    plan), so only the chat snapshot decides exhaustion here.
+    plan), so only the chat snapshot decides exhaustion here. A zero in a
+    cached snapshot does not verify current exhaustion (it may be stale),
+    so only a live-fetched snapshot (`_live`) can mark this exhausted;
+    anything unverified is assumed usable.
     """
     quotas = meta.get("quotas") or {}
     snap = quotas.get("chat") if isinstance(quotas.get("chat"), dict) else None
@@ -1034,8 +1038,11 @@ def copilot_candidate_quota(meta: dict) -> dict:
     note = copilot_quota_note(meta) or "Copilot chat quota snapshot unavailable."
     if snap.get("unlimited"):
         q = make_quota("ok", note, source, remaining=rem, limit=ent, window="chat")
-    elif is_number(rem) and rem == 0:
+    elif is_number(rem) and rem == 0 and meta.get("_live"):
         q = make_quota("exhausted", note, source, remaining=rem, limit=ent, window="chat")
+    elif is_number(rem) and rem == 0:
+        q = make_quota("unknown", note + " (cached snapshot; exhaustion not verified live, assuming usable)",
+                       source, remaining=rem, limit=ent, window="chat")
     elif is_number(rem):
         q = make_quota("ok", note, source, remaining=rem, limit=ent, window="chat")
     else:
@@ -1114,9 +1121,13 @@ def rule_generic(pid, label, pmodels, ctx, creds):
 # passively in their rules above. Google, Groq and OpenCode Zen do not publish
 # remaining quota for an API key/OAuth token, so (unless --skip-quota-probes
 # or --offline) each free candidate route gets one minimal 1-token request:
-#   200            -> route currently usable ("ok")
-#   429 quota error -> "exhausted" (daily/pool) or "limited" (per-minute)
-#   anything else  -> "unknown" (inconclusive; never treated as exhausted)
+#   200             -> route currently usable ("ok")
+#   verified daily/pool exhaustion (explicit zero daily quota, or an explicit
+#                    free-usage-limit error) -> "exhausted" (excluded)
+#   any other 429   -> "limited" (flagged, but kept: exhaustion not verified)
+#   anything else   -> "unknown" (inconclusive; assumed usable, never excluded)
+# Policy: err on the side of assuming a route is good. A route is excluded
+# only when exhaustion is positively verified for that route right now.
 # Credentials travel only in Authorization/x-goog-api-key headers and are
 # redacted from every note/error string derived from a response.
 # ---------------------------------------------------------------------------
@@ -1151,17 +1162,20 @@ def _probe_google(model_id: str, key: str, secrets: list[str]) -> dict:
     if status == 429:
         _head, message, quota_id = _probe_error_fields(obj)
         quota_id = _redact(quota_id, secrets)
+        # Only an explicit PerDay quotaId verifies daily exhaustion; a bare
+        # 429 (often a per-minute limit) is flagged as limited, not excluded.
         if "PerDay" in quota_id:
             qstatus, window = "exhausted", "day"
         elif "PerMinute" in quota_id:
             qstatus, window = "limited", "minute"
         else:
-            qstatus, window = "exhausted", "unknown"
+            qstatus, window = "limited", "unknown"
         label = "Google daily quota exhausted" if window == "day" else (
-            "Google per-minute quota exhausted right now" if window == "minute" else "Google quota exhausted (429)")
+            "Google per-minute quota exhausted right now" if window == "minute"
+            else "Google rate-limited right now; daily exhaustion not verified")
         note = label + (f" [{quota_id}]" if quota_id else "") + "."
         return make_quota(qstatus, _redact(note, secrets), URL_GOOGLE_MODEL_BASE, window=window)
-    return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}).",
+    return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}); assuming usable.",
                       URL_GOOGLE_MODEL_BASE)
 
 
@@ -1197,7 +1211,7 @@ def _probe_groq(model_id: str, key: str, secrets: list[str]) -> dict:
         if rem_req is not None and lim_req is not None:
             note = f"{rem_req}/{lim_req} free requests left today."
         return make_quota("ok", note, URL_GROQ_CHAT, remaining=rem_req, limit=lim_req, window="day")
-    return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}).", URL_GROQ_CHAT)
+    return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}); assuming usable.", URL_GROQ_CHAT)
 
 
 def _probe_opencode(model_id: str, token: str, secrets: list[str]) -> dict:
@@ -1215,16 +1229,25 @@ def _probe_opencode(model_id: str, token: str, secrets: list[str]) -> dict:
                           URL_OPENCODE_ZEN_CHAT, window="unknown")
     if status == 429:
         head, message, _qid = _probe_error_fields(obj)
+        # Only the explicit free-usage-limit error verifies pool exhaustion;
+        # any other 429 may be a transient per-minute limit, so keep the
+        # route and flag it as limited instead of excluding it.
         pool = "FreeUsageLimit" in head or "Free usage limit" in _redact(message, secrets)
-        note = "OpenCode free usage limit reached" if pool else "OpenCode quota exhausted (HTTP 429)"
+        if pool:
+            note = "OpenCode free usage limit reached"
+            if retry_txt:
+                note += f"; resets in ~{retry_txt}"
+            return make_quota("exhausted", _redact(note + ".", secrets), URL_OPENCODE_ZEN_CHAT,
+                              window="pool")
+        note = "OpenCode rate-limited right now (HTTP 429); exhaustion not verified"
         if retry_txt:
-            note += f"; resets in ~{retry_txt}"
-        return make_quota("exhausted", _redact(note + ".", secrets), URL_OPENCODE_ZEN_CHAT,
-                          window="pool" if pool else "unknown")
+            note += f"; retry in ~{retry_txt}"
+        return make_quota("limited", _redact(note + ".", secrets), URL_OPENCODE_ZEN_CHAT,
+                          window="unknown")
     if status in (401, 403):
-        return make_quota("unknown", f"Quota probe inconclusive (HTTP {status}; stored credential may not be a Zen API key).",
+        return make_quota("unknown", f"Quota probe inconclusive (HTTP {status}; stored credential may not be a Zen API key); assuming usable.",
                           URL_OPENCODE_ZEN_CHAT)
-    return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}).",
+    return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}); assuming usable.",
                       URL_OPENCODE_ZEN_CHAT)
 
 
