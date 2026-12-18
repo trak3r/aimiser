@@ -21,7 +21,7 @@ Useful options:
 ./aimiser.py --json          # machine-readable output
 ./aimiser.py --verbose       # include providers, other models, scoring, sources, warnings
 ./aimiser.py --no-color      # disable ANSI colors
-./aimiser.py --skip-quota-probes   # don't send 1-token quota probes to Google/Groq
+./aimiser.py --skip-quota-probes   # don't send live quota/billing probes to Google/Groq/OpenCode
 ./aimiser.py --include-exhausted   # rank quota-exhausted routes anyway (default: exclude them)
 ```
 
@@ -37,7 +37,7 @@ Suggested cron schedule (daily and mid-day, when free quotas may reset/exhaust):
 - **Current free tiers**:
   - `opencode`: zero-cost active models + free-model notes from OpenCode Console docs.
   - `openrouter`: `:free` model routes (excludes paid auto/fusion/pareto routers) + live daily free-request quota via the OpenRouter key endpoint when available.
-  - `google`: Gemini API free-tier models parsed from Google's pricing table. Quota checks cover only the AI Studio API-key pool (the route OpenCode uses); Antigravity's weekly agent quota and Vertex AI quota are separate pools, are not checked, and can be exhausted while this tool still (correctly, for its route) recommends a model.
+  - `google`: Gemini API free-tier models parsed from Google's pricing table, but only when the connected key is on the unpaid free tier. A billed key is detected with one paid-only model probe (`gemini-4-carbon`); billed Google routes are not recommended as free. OpenCode's title-bar cost counter uses catalog list prices, so a free-tier key can still show a dollar estimate even when Google bills $0. Quota checks cover only the AI Studio API-key pool (the route OpenCode uses); Antigravity's weekly agent quota and Vertex AI quota are separate pools, are not checked, and can be exhausted while this tool still (correctly, for its route) recommends a model.
   - `groq`: Free-plan model rows and RPM/RPD/TPM/TPD limits parsed from Groq rate-limit docs.
   - `github-copilot`: verifies the connected Copilot plan and quotas; on a Free plan maps OpenCode's `auto` model to Copilot's free auto route when advertised.
   - `mistral` / `ollama-cloud`: reported as no free API tier with a reason when docs say so.
@@ -45,8 +45,8 @@ Suggested cron schedule (daily and mid-day, when free quotas may reset/exhaust):
 - **Live quota checks** (exhausted routes are excluded from the chart and listed separately under "Exhausted today" with `--verbose`; `--include-exhausted` ranks them anyway):
   - `openrouter`: remaining daily free requests from the key-usage endpoint (account-wide pool).
   - `github-copilot`: `chat` quota snapshot governing the Free auto route (the `premium_interactions` pool reads 0/0 on Free plans and does not govern that route).
-  - `google` / `groq`: these providers publish no remaining-quota API for a key, so each free route gets one minimal 1-token probe request (HTTP 200 = usable; only a *verified* exhausted signal — Groq's zero remaining-requests header or Google's per-day `quotaId` — excludes a route; any other 429 — and a Google 503 high-demand response — is "rate-limited/unavailable right now" and anything else inconclusive is kept as assumed-usable, with "quota unverified" shown in the chart). Groq probes also read its `x-ratelimit-*` headers for exact remaining daily requests. Use `--skip-quota-probes` to disable probing; `--offline` never probes.
-  - `opencode`: not probed. Its free gateways return the same `FreeUsageLimitError` with no credentials at all as with the connected account's token (only a bogus token differs, with a 401), so that error cannot verify this account's quota — it reflects a shared free-campaign pool. OpenCode routes are therefore assumed usable.
+  - `google` / `groq`: these providers publish no remaining-quota API for a key, so each free route gets one minimal 1-token probe request (HTTP 200 = usable; only a *verified* exhausted signal — Groq's zero remaining-requests header or Google's per-day `quotaId` — excludes a route; any other 429 — and a Google 503 high-demand response — is "rate-limited/unavailable right now" and anything else inconclusive is kept as assumed-usable, with "quota unverified" shown in the chart). Groq probes also read its `x-ratelimit-*` headers for exact remaining daily requests. Google also sends one paid-only Carbon probe to see whether the connected key is billed. Use `--skip-quota-probes` to disable probing; `--offline` never probes.
+  - `opencode`: one 1-token probe against the shared free-message pool. An explicit `FreeUsageLimitError` (the same "You've used today's free messages" refusal the app shows) marks every OpenCode free route exhausted. If the live probe is skipped or inconclusive, a newer local OpenCode session error of that type is used instead.
   - Policy: err on the side of assuming a route is good — a route is excluded only when exhaustion is positively verified right now (explicit zero from a live usage endpoint, or a verified probe signal above). Stale cached snapshots, ambiguous 429s, and inconclusive probes never exclude a route.
   - Credentials are read only from OpenCode's local credential store, sent only as `Authorization`/`x-goog-api-key` headers (never in URLs), never printed, logged, cached, or included in `--json` output; provider error text is redacted before display.
 - **Coding scores**: weighted composite of Artificial Analysis public benchmark data:
@@ -62,7 +62,7 @@ Suggested cron schedule (daily and mid-day, when free quotas may reset/exhaust):
 Cache location: `~/.cache/aimiser` (override with `AIMISER_CACHE_DIR`).
 - Provider/model snapshot, pricing/rate-limit docs, and AA leaderboard: 12 hours.
 - Individual AA model pages: 7 days.
-- Live quota checks run on each online invocation and are never cached: OpenRouter/Copilot usage endpoints, plus 1-token probes for Google/Groq free routes (see above; `--skip-quota-probes` opts out). A probe costs one tiny request against the route it checks and counts toward that route's free daily allowance.
+- Live quota checks run on each online invocation and are never cached: OpenRouter/Copilot usage endpoints, plus 1-token probes for Google/Groq/OpenCode free routes and one Google paid-tier check (see above; `--skip-quota-probes` opts out). A probe costs one tiny request against the route it checks and counts toward that route's free daily allowance.
 - Network failures fall back to stale cache with warnings; partial provider failures do not stop the report.
 
 Free-tier availability and quotas can change at any time. Treat the output as a research aid and verify with the provider before relying on a model for important work.
