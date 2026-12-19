@@ -2059,6 +2059,37 @@ def build_groups(candidates: list[dict]) -> list[dict]:
     return groups
 
 
+# Providers whose free quota is one shared pool, not a per-model allowance.
+SHARED_QUOTA_PROVIDERS = {
+    "opencode": "shared free-message pool",
+    "openrouter": "shared daily free-request pool",
+    "github-copilot": "shared chat quota",
+}
+
+
+def collapse_exhausted_groups(groups: list[dict]) -> list[dict]:
+    """Count a shared provider pool once instead of once per blocked model."""
+    collapsed: list[dict] = []
+    shared: dict[str, list[dict]] = {}
+    for group in groups:
+        pid = group.get("provider_id") or ""
+        if pid in SHARED_QUOTA_PROVIDERS:
+            shared.setdefault(pid, []).append(group)
+        else:
+            collapsed.append(group)
+    for pid, members in shared.items():
+        primary = members[0]
+        n = len(members)
+        pool = SHARED_QUOTA_PROVIDERS[pid]
+        collapsed.append({
+            **primary,
+            "display_name": f"{pool} ({n} model{'s' if n != 1 else ''})",
+            "coding_score": None,
+            "collapsed_count": n,
+        })
+    return collapsed
+
+
 def serialize_group(group: dict) -> dict:
     primary = group["primary"]
     data = serialize_candidate(primary)
@@ -2265,7 +2296,7 @@ def render_exhausted_models(groups: list[dict], use_color: bool) -> list[str]:
         suffix = q_note or "quota exhausted"
         line += color(f"  · {suffix}", "red", use_color)
         lines.append(line)
-    lines.append(color("  Exhausted routes are excluded above; use --include-exhausted to rank them anyway.", "dim", use_color))
+    lines.append(color("  Exhausted quotas are excluded above; use --include-exhausted to rank them anyway.", "dim", use_color))
     return lines
 
 
@@ -2275,7 +2306,7 @@ def render_report(providers_report, groups, top_n, use_color, ctx, verbose: bool
         lines = render_group_chart(groups, top_n, use_color, verbose=False)
         if exhausted_groups:
             lines.append(color(
-                f"  ({len(exhausted_groups)} exhausted route(s) excluded — run with --verbose to list them.)",
+                f"  ({len(exhausted_groups)} exhausted quota(s) excluded — run with --verbose to list them.)",
                 "yellow", use_color))
         return "\n".join(lines) + "\n"
 
@@ -2307,7 +2338,7 @@ def render_report(providers_report, groups, top_n, use_color, ctx, verbose: bool
         color("SOURCES & CACHE", "bold", use_color),
         "  OpenCode live provider/model catalog · provider pricing/limits docs · Artificial Analysis public leaderboard/model pages.",
         "  Quota: OpenRouter/Copilot usage APIs are checked live; Google/Groq/OpenCode get a minimal live probe (OpenCode's FreeUsageLimitError excludes the shared free-message pool). Google also checks whether the connected key is billed.",
-        "  (skip with --skip-quota-probes). Exhausted routes are excluded from the chart and listed separately (--include-exhausted to rank them).",
+        "  (skip with --skip-quota-probes). Exhausted quotas are excluded from the chart and listed separately (--include-exhausted to rank them).",
         f"  Cache: {CACHE_DIR} (docs/leaderboard 12h; AA model pages 7d). Use --refresh to bypass cache, --offline for cache-only.",
         "  Free-tier availability and limits can change at any time; verify with the provider before relying on it.",
     ])
@@ -2461,7 +2492,7 @@ def main(argv: list[str] | None = None) -> int:
             chart_candidates = [c for c in candidates if not quota_exhausted(c)]
             exhausted_candidates = [c for c in candidates if quota_exhausted(c)]
         groups = build_groups(chart_candidates)
-        exhausted_groups = build_groups(exhausted_candidates) if exhausted_candidates else []
+        exhausted_groups = collapse_exhausted_groups(build_groups(exhausted_candidates)) if exhausted_candidates else []
         top_n = min(args.top, len(groups)) if groups else args.top
     except Exception as exc:  # noqa: BLE001
         print(f"{APP_NAME}: fatal error: {exc}", file=sys.stderr)
@@ -2490,7 +2521,8 @@ def main(argv: list[str] | None = None) -> int:
             "quota": {
                 "probes_skipped": bool(args.skip_quota_probes or args.offline),
                 "exhausted_included_in_ranking": bool(args.include_exhausted),
-                "exhausted_count": len(exhausted_candidates),
+                "exhausted_count": len(exhausted_groups),
+                "exhausted_route_count": len(exhausted_candidates),
             },
             "top": [serialize_group(g) for g in groups[:top_n]],
             "models": [serialize_group(g) for g in groups],
