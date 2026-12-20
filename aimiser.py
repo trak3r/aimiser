@@ -1389,10 +1389,9 @@ def _probe_opencode(model_id: str, token: str | None, secrets: list[str]) -> dic
         return make_quota("ok", "Live probe OK; OpenCode does not report remaining free quota via API.",
                           URL_OPENCODE_INFERENCE_CHAT, window="unknown")
     if status == 429 and _opencode_free_limit_error(obj):
-        note = "OpenCode free usage limit reached"
-        if retry_txt:
-            note += f"; resets in ~{retry_txt}"
-        return make_quota("exhausted", _redact(note + ".", secrets), URL_OPENCODE_INFERENCE_CHAT,
+        # Console jitters free-tier Retry-After to 3600+0–900s, so it is not a reset time.
+        note = "OpenCode free usage limit reached; reset time not published."
+        return make_quota("exhausted", _redact(note, secrets), URL_OPENCODE_INFERENCE_CHAT,
                           window="pool")
     if status == 429:
         note = "OpenCode rate-limited right now (HTTP 429); exhaustion not verified"
