@@ -1223,17 +1223,29 @@ PROBE_PROVIDERS = ("google", "groq", "opencode")
 GOOGLE_PAID_TIER_PROBE_MODEL = "gemini-4-carbon"
 
 
+def _google_quota_ids(err: dict) -> list[str]:
+    """Collect Google quota IDs from error details and nested QuotaFailure rows."""
+    ids: list[str] = []
+    for detail in err.get("details") or []:
+        if not isinstance(detail, dict):
+            continue
+        if detail.get("quotaId"):
+            ids.append(str(detail["quotaId"]))
+        for viol in detail.get("violations") or []:
+            if isinstance(viol, dict) and viol.get("quotaId"):
+                ids.append(str(viol["quotaId"]))
+    return ids
+
+
 def _probe_error_fields(obj) -> tuple[str, str, str]:
     """Return (code/status/type text, message, quota_id) from an error body."""
     err = obj.get("error") if isinstance(obj, dict) else None
     if not isinstance(err, dict):
         return "", "", ""
     head = " ".join(str(err.get(k) or "") for k in ("code", "status", "type"))
-    quota_id = ""
-    for detail in err.get("details") or []:
-        if isinstance(detail, dict) and detail.get("quotaId"):
-            quota_id = str(detail["quotaId"])
-            break
+    ids = _google_quota_ids(err)
+    # Prefer a daily quota ID when Google reports more than one violation.
+    quota_id = next((qid for qid in ids if "PerDay" in qid), ids[0] if ids else "")
     return head.strip(), str(err.get("message") or ""), quota_id
 
 
@@ -1250,11 +1262,13 @@ def _probe_google(model_id: str, key: str, secrets: list[str]) -> dict:
     if status == 429:
         _head, message, quota_id = _probe_error_fields(obj)
         quota_id = _redact(quota_id, secrets)
-        # Only an explicit PerDay quotaId verifies daily exhaustion; a bare
+        # Only an explicit daily signal verifies daily exhaustion; a bare
         # 429 (often a per-minute limit) is flagged as limited, not excluded.
-        if "PerDay" in quota_id:
+        daily = "PerDay" in quota_id or "per day" in (message or "").lower()
+        minute = "PerMinute" in quota_id or "per minute" in (message or "").lower()
+        if daily:
             qstatus, window = "exhausted", "day"
-        elif "PerMinute" in quota_id:
+        elif minute:
             qstatus, window = "limited", "minute"
         else:
             qstatus, window = "limited", "unknown"
