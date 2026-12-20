@@ -25,6 +25,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -50,7 +51,7 @@ OR_QUOTA_TTL = 5 * 60               # unused (live lookup), kept for documentati
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) aimiser/1.0"
 
 URL_OPENCODE_CONSOLE_DOCS = "https://opencode.ai/docs/console/models.md"
-URL_OPENCODE_INFERENCE_CHAT = "https://opencode.ai/inference/openai/v1/chat/completions"
+OPENCODE_PROBE_SOURCE = "OpenCode client test message"
 URL_OPENROUTER_KEY = "https://openrouter.ai/api/v1/key"
 URL_GROQ_CHAT = "https://api.groq.com/openai/v1/chat/completions"
 URL_GOOGLE_MODEL_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -353,19 +354,6 @@ def _header_int(headers: dict, name: str) -> int | None:
         return None
 
 
-def _human_retry(seconds) -> str:
-    if not is_number(seconds) or seconds <= 0:
-        return ""
-    s = int(seconds)
-    if s < 60:
-        return f"{s}s"
-    if s < 3600:
-        return f"{s // 60}m"
-    if s < 86400:
-        return f"{s // 3600}h{s % 3600 // 60:02d}m"
-    return f"{s // 86400}d{(s % 86400) // 3600}h"
-
-
 def html_to_text(raw: str) -> str:
     t = re.sub(r"<script\b.*?</script>|<style\b.*?</style>", " ", raw, flags=re.S | re.I)
     t = html.unescape(re.sub(r"<[^>]+>", " ", t))
@@ -450,6 +438,8 @@ def find_opencode_cli() -> str | None:
         if found:
             return found
     patterns = [
+        "/Applications/OpenCode.app/Contents/Resources/opencode-cli",
+        str(Path.home() / "Applications/OpenCode.app/Contents/Resources/opencode-cli"),
         str(Path.home() / "Library/Application Support/ai.opencode.desktop/cli/*/opencode-cli"),
         str(Path.home() / ".local/share/opencode/cli/*/opencode-cli"),
         str(Path.home() / ".config/opencode/cli/*/opencode-cli"),
@@ -555,16 +545,20 @@ def provider_label(pid: str, api_name: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _cost_pair(model: dict | None) -> tuple[float, float] | None:
+    cost = (model or {}).get("cost")
+    row = cost[0] if isinstance(cost, list) and cost else cost
+    if not isinstance(row, dict):
+        return None
+    inp, out = row.get("input"), row.get("output")
+    if is_number(inp) and is_number(out):
+        return float(inp), float(out)
+    return None
+
+
 def is_zero_cost(model: dict) -> bool:
-    cost = model.get("cost")
-    if isinstance(cost, list) and cost:
-        c0 = cost[0] or {}
-        if isinstance(c0, dict) and c0.get("input") == 0 and c0.get("output") == 0:
-            return True
-    if isinstance(cost, dict):
-        if cost.get("input") == 0 and cost.get("output") == 0:
-            return True
-    return False
+    pair = _cost_pair(model)
+    return bool(pair and pair[0] == 0 and pair[1] == 0)
 
 
 def is_coding_capable(model: dict) -> bool:
@@ -623,6 +617,7 @@ def make_candidate(
         "model_name": model_name or model_id or "",
         "display_name": display_name or clean_display_name(model_name or model_id or ""),
         "context": context,
+        "cost": (sum(_cost_pair(model)) if model and _cost_pair(model) else None),
         "free_note": free_note.strip(" ;·"),
         "free_details": (free_details or free_note).strip(),
         "source": source,
@@ -1209,7 +1204,7 @@ def rule_generic(pid, label, pmodels, ctx, creds):
 # or --offline) free routes get a minimal live check:
 #   200             -> route currently usable ("ok")
 #   verified daily exhaustion (explicit zero daily quota, or OpenCode's
-#                    FreeUsageLimitError) -> "exhausted" (excluded)
+#                    free-limit refusal from a client test message) -> "exhausted" (excluded)
 #   any other 429   -> "limited" (flagged, but kept: exhaustion not verified)
 #   anything else   -> "unknown" (inconclusive; assumed usable, never excluded)
 # Policy: err on the side of assuming a route is good. A route is excluded
@@ -1217,6 +1212,9 @@ def rule_generic(pid, label, pmodels, ctx, creds):
 # error is treated as verified because it is the same refusal the app shows
 # the signed-in user ("You've used today's free messages"); a shared network
 # pool still means those models are not usable for free from this client.
+# OpenCode free models are checked by sending that client a short test
+# message: a raw inference API call can return FreeUsageLimitError even
+# while the signed-in app still answers.
 # Credentials travel only in Authorization/x-goog-api-key headers and are
 # redacted from every note/error string derived from a response.
 # ---------------------------------------------------------------------------
@@ -1369,41 +1367,146 @@ def _probe_groq(model_id: str, key: str, secrets: list[str]) -> dict:
     return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}); assuming usable.", URL_GROQ_CHAT)
 
 
-def _opencode_free_limit_error(obj) -> bool:
-    head, message, _qid = _probe_error_fields(obj)
-    blob = f"{head} {message}"
-    return "FreeUsageLimit" in blob or "Free usage limit" in blob or "free messages" in blob.lower()
+def _opencode_free_limit_text(text: str) -> bool:
+    blob = (text or "").lower()
+    return (
+        "freeusagelimit" in blob
+        or "free usage limit" in blob
+        or "free messages" in blob
+        or "provider.free-limit" in blob
+        or "used today's free" in blob
+        or "used today’s free" in blob
+    )
 
 
-def _probe_opencode(model_id: str, token: str | None, secrets: list[str]) -> dict:
-    payload = {
-        "model": model_id,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
-    }
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    status, hdrs, obj = http_post_json_live(URL_OPENCODE_INFERENCE_CHAT, headers=headers, payload=payload)
-    retry = _header_int(hdrs, "retry-after")
-    retry_txt = _human_retry(retry)
-    if status == 200:
-        return make_quota("ok", "Live probe OK; OpenCode does not report remaining free quota via API.",
-                          URL_OPENCODE_INFERENCE_CHAT, window="unknown")
-    if status == 429 and _opencode_free_limit_error(obj):
-        # Console jitters free-tier Retry-After to 3600+0–900s, so it is not a reset time.
-        note = "OpenCode free usage limit reached; reset time not published."
-        return make_quota("exhausted", _redact(note, secrets), URL_OPENCODE_INFERENCE_CHAT,
-                          window="pool")
-    if status == 429:
-        note = "OpenCode rate-limited right now (HTTP 429); exhaustion not verified"
-        if retry_txt:
-            note += f"; retry in ~{retry_txt}"
-        return make_quota("limited", _redact(note + ".", secrets), URL_OPENCODE_INFERENCE_CHAT,
-                          window="unknown")
-    if status in (401, 403):
-        return make_quota("unknown", f"Quota probe inconclusive (HTTP {status}; stored OpenCode credential was rejected); assuming usable.",
-                          URL_OPENCODE_INFERENCE_CHAT)
-    return make_quota("unknown", f"Quota probe inconclusive (HTTP {status or 'network error'}); assuming usable.",
-                      URL_OPENCODE_INFERENCE_CHAT)
+def _opencode_run_events(stdout: str) -> tuple[list[str], list[str], str]:
+    texts: list[str] = []
+    errors: list[str] = []
+    session_id = ""
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        session_id = session_id or str(obj.get("sessionID") or obj.get("sessionId") or "")
+        kind = str(obj.get("type") or "")
+        part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+        if kind == "text" and part.get("text"):
+            texts.append(str(part.get("text")))
+        err = obj.get("error") if isinstance(obj.get("error"), dict) else {}
+        if kind == "error" or err:
+            errors.append(" ".join(
+                str(item) for item in (
+                    err.get("type"), err.get("name"), err.get("message"), obj.get("message")
+                ) if item
+            ))
+    return texts, errors, session_id
+
+
+def _delete_opencode_session(cli: str, session_id: str, cwd: str) -> None:
+    if not session_id:
+        return
+    try:
+        subprocess.run(
+            [cli, "session", "delete", session_id],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            cwd=cwd,
+        )
+    except Exception:  # noqa: BLE001 - leftover archived probe sessions are harmless
+        return
+
+
+def _cheapest_opencode_model(cands: list[dict]) -> str:
+    """Pick the lowest catalog-cost OpenCode free route; ties go to smaller context."""
+    usable = [c for c in cands if c.get("model_id")]
+    if not usable:
+        return ""
+
+    def key(cand: dict):
+        cost = cand.get("cost")
+        cost_n = float(cost) if is_number(cost) else 0.0
+        ctx = cand.get("context")
+        ctx_n = float(ctx) if is_number(ctx) else float("inf")
+        return (cost_n, ctx_n, str(cand.get("model_id") or ""))
+
+    return str(min(usable, key=key).get("model_id") or "")
+
+
+def _probe_opencode(model_id: str, secrets: list[str]) -> dict:
+    """Send one short OpenCode client message and see whether the free pool answers."""
+    cli = find_opencode_cli()
+    if not cli:
+        return make_quota(
+            "unknown",
+            "Quota probe inconclusive (OpenCode CLI not found); assuming usable.",
+            OPENCODE_PROBE_SOURCE,
+        )
+    prompt = "Reply with exactly OK. Do not use tools or edit files."
+    session_id = ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="aimiser-opencode-") as tmp:
+            proc = subprocess.run(
+                [
+                    cli, "run",
+                    "--archived",
+                    "--format", "json",
+                    "--agent", "plan",
+                    "--title", "aimiser quota probe",
+                    "--model", f"opencode/{model_id}",
+                    "--log-level", "error",
+                    prompt,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                cwd=tmp,
+            )
+            texts, errors, session_id = _opencode_run_events(proc.stdout)
+            blob = "\n".join(
+                part for part in (proc.stdout, proc.stderr, "\n".join(texts), "\n".join(errors)) if part
+            )
+            if _opencode_free_limit_text(blob):
+                return make_quota(
+                    "exhausted",
+                    "OpenCode free usage limit reached; reset time not published.",
+                    OPENCODE_PROBE_SOURCE,
+                    window="pool",
+                )
+            if texts or (proc.returncode == 0 and not errors and (proc.stdout or "").strip()):
+                return make_quota(
+                    "ok",
+                    "OpenCode client test message answered; remaining free quota is unpublished.",
+                    OPENCODE_PROBE_SOURCE,
+                    window="unknown",
+                )
+            detail = _redact((proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:180], secrets)
+            note = "Quota probe inconclusive"
+            if detail:
+                note += f" ({detail})"
+            note += "; assuming usable."
+            return make_quota("unknown", note, OPENCODE_PROBE_SOURCE)
+    except subprocess.TimeoutExpired:
+        return make_quota(
+            "unknown",
+            "Quota probe inconclusive (OpenCode test message timed out); assuming usable.",
+            OPENCODE_PROBE_SOURCE,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return make_quota(
+            "unknown",
+            f"Quota probe inconclusive ({type(exc).__name__}); assuming usable.",
+            OPENCODE_PROBE_SOURCE,
+        )
+    finally:
+        if session_id:
+            _delete_opencode_session(cli, session_id, str(Path.home()))
 
 
 def opencode_local_quota() -> dict | None:
@@ -1471,8 +1574,7 @@ def probe_candidate_quota(pid: str, model_id: str, creds: dict) -> dict | None:
         key = _cred_value(creds, pid, "key", "apiKey", "access", "token")
         return _probe_groq(model_id, key, secrets) if key else None
     if pid == "opencode":
-        token = _cred_value(creds, pid, "access", "key", "token")
-        return _probe_opencode(model_id, token, secrets)
+        return _probe_opencode(model_id, secrets)
     return None
 
 
@@ -1495,10 +1597,9 @@ def apply_quota_probes(candidates: list[dict], creds: dict, ctx: dict) -> None:
                 continue
             if pid == "opencode":
                 # One shared free-message pool covers every OpenCode free route.
-                if not opencode_model:
-                    opencode_model = model_id
                 continue
             keys[(pid, model_id)] = None
+        opencode_model = _cheapest_opencode_model(opencode_cands)
         if opencode_model:
             keys[("opencode", opencode_model)] = None
         results: dict[tuple[str, str], dict] = {}
@@ -2336,7 +2437,7 @@ def render_report(providers_report, groups, top_n, use_color, ctx, verbose: bool
         "",
         color("SOURCES & CACHE", "bold", use_color),
         "  OpenCode live provider/model catalog · provider pricing/limits docs · Artificial Analysis public leaderboard/model pages.",
-        "  Quota: OpenRouter/Copilot usage APIs are checked live; Google/Groq/OpenCode get a minimal live probe (OpenCode's FreeUsageLimitError excludes the shared free-message pool). Google also checks whether the connected key is billed.",
+        "  Quota: OpenRouter/Copilot usage APIs are checked live; Google/Groq get a minimal live probe. OpenCode gets one short client test message on the cheapest free model (a free-limit refusal excludes the shared free-message pool). Google also checks whether the connected key is billed.",
         "  (skip with --skip-quota-probes). Exhausted quotas are excluded from the chart and listed separately (--include-exhausted to rank them).",
         f"  Cache: {CACHE_DIR} (docs/leaderboard 12h; AA model pages 7d). Use --refresh to bypass cache, --offline for cache-only.",
         "  Free-tier availability and limits can change at any time; verify with the provider before relying on it.",
@@ -2457,7 +2558,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verbose", action="store_true", help="show providers, other models, scoring, sources, and warnings")
     parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     parser.add_argument("--skip-quota-probes", action="store_true",
-                        help="do not send live quota/billing probes to Google/Groq/OpenCode; OpenRouter/Copilot are still checked passively, and OpenCode local free-limit errors are still honored")
+                        help="do not send live quota/billing probes to Google/Groq, and do not send an OpenCode client test message; OpenRouter/Copilot are still checked passively, and OpenCode local free-limit errors are still honored")
     parser.add_argument("--include-exhausted", action="store_true",
                         help="rank quota-exhausted routes in the chart instead of listing them separately as not recommended")
     args = parser.parse_args(argv)
