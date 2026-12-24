@@ -129,19 +129,36 @@ def warn(message: str) -> None:
 class Progress:
     """Phase progress on stderr, so stdout (chart / --json) stays clean.
 
-    On a TTY this shows a spinner with elapsed time; otherwise it prints
+    On a TTY this shows a braille-dots spinner with elapsed time (frames
+    inlined, in the spirit of benjilx/cli-kit -- no dependency, and no
+    fake percentage for these indeterminate phases); otherwise it prints
     one line per phase (useful in cron logs).
     """
 
-    _FRAMES = "-\\|/"
+    _FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    _INTERVAL = 0.08
 
-    def __init__(self, enabled: bool, spinner: bool):
+    def __init__(self, enabled: bool, spinner: bool, color_enabled: bool = False):
         self.enabled = enabled
         self.spinner = spinner
+        self.color_enabled = color_enabled
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._start = 0.0
         self._label = ""
+
+    def _spin_line(self, frame: str, elapsed: float) -> str:
+        if self.color_enabled:
+            return (f"{ANSI['cyan']}{frame}{ANSI['reset']} {self._label}… "
+                    f"{ANSI['dim']}{elapsed:.1f}s{ANSI['reset']}")
+        return f"{frame} {self._label}… {elapsed:.1f}s"
+
+    def _done_line(self, elapsed: float, ok: bool) -> str:
+        mark = "✓" if ok else "✗"
+        if self.color_enabled:
+            mark = color(mark, "green" if ok else "red", True)
+            return f"{mark} {self._label} {ANSI['dim']}({elapsed:.1f}s){ANSI['reset']}"
+        return f"{mark} {self._label} ({elapsed:.1f}s)"
 
     def _spin(self) -> None:
         i = 0
@@ -149,8 +166,9 @@ class Progress:
             elapsed = time.time() - self._start
             frame = self._FRAMES[i % len(self._FRAMES)]
             i += 1
-            print(f"\r{self._label} {frame} {elapsed:.0f}s  ", end="", file=sys.stderr, flush=True)
-            self._stop.wait(0.12)
+            # \033[K clears to end-of-line so a shrinking frame never leaves residue.
+            print(f"\r{self._spin_line(frame, elapsed)}\033[K", end="", file=sys.stderr, flush=True)
+            self._stop.wait(self._INTERVAL)
 
     @contextlib.contextmanager
     def phase(self, label: str):
@@ -165,16 +183,17 @@ class Progress:
             self._thread.start()
         else:
             print(f"{label}...", file=sys.stderr, flush=True)
+        ok = False
         try:
             yield
+            ok = True
         finally:
             elapsed = time.time() - self._start
             if self.spinner:
                 self._stop.set()
                 if self._thread is not None:
                     self._thread.join(timeout=1)
-                print(f"\r{label} done ({elapsed:.1f}s)  ", file=sys.stderr, flush=True)
-                print("", file=sys.stderr, flush=True)
+                print(f"\r{self._done_line(elapsed, ok)}\033[K", file=sys.stderr, flush=True)
             else:
                 print(f"{label} done ({elapsed:.1f}s)", file=sys.stderr, flush=True)
 
@@ -2594,6 +2613,7 @@ def main(argv: list[str] | None = None) -> int:
     progress = Progress(
         enabled=not args.json,
         spinner=(not args.json and sys.stderr.isatty()),
+        color_enabled=(not args.no_color and os.environ.get("NO_COLOR") is None),
     )
     try:
         with progress.phase("Discovering providers, free tiers and quotas"):
